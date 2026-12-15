@@ -607,89 +607,102 @@ final class SyncEngine: ObservableObject {
                     // Set to 0 (or remove entirely) before releasing to production.
                     let debugPageLimit = 0   // e.g. 1000 to test resume after 1 page
 
-                    rawABM = try await abmService.fetchOrgDevices(
-                        pageSize:       pageSize,
-                        resumeCursor:   savedCursor,
-                        debugPageLimit: debugPageLimit,
-                        batchFlushPages: 10,
-                        filters:        quickFilters,
-                        onProgress: { [weak self] fetched, total in
-                            guard let self else { return }
-                            self.totalSteps  = max(total, fetched)
-                            self.currentStep = fetched
-                            self.stepLabel   = axmQuickSync
-                                ? "Checking Apple for newly added devices… \(fetched)"
-                                : "Fetching org devices from Apple… \(fetched)/\(max(total, fetched))"
-                            if let s = self.stepStartTime { self.stepElapsed = Self.fmtElapsed(-s.timeIntervalSinceNow) }
-                        },
-                        onBatchReady: { [weak self] batch, nextCursor in
-                            guard let self else { return }
-                            // Quick sync: the 1-day overlap re-returns known devices — commit only
-                            // ones with no Apple record yet, and never touch the resume cursor (a
-                            // replayed cursor would lose its filter and become a full fetch).
-                            if axmQuickSync {
-                                if !batch.isEmpty {
-                                    let existingSnap = await store.fetchDevicesForMerge(serials: Set(batch.map(\.serialNumber)))
-                                    let existingBySerial = Dictionary(existingSnap.map { ($0.serialNumber, $0) }, uniquingKeysWith: { a, _ in a })
-                                    let newOnes = batch.filter { existingBySerial[$0.serialNumber]?.axmDeviceId == nil }
-                                    if !newOnes.isEmpty {
+                    // A rejected saved cursor restarts from page 1 once; the service only
+                    // throws staleResumeCursor when resuming, so the retry can't loop.
+                    var resumeFrom = savedCursor
+                    while true {
+                        do {
+                            rawABM = try await abmService.fetchOrgDevices(
+                                pageSize:       pageSize,
+                                resumeCursor:   resumeFrom,
+                                debugPageLimit: debugPageLimit,
+                                batchFlushPages: 10,
+                                filters:        quickFilters,
+                                onProgress: { [weak self] fetched, total in
+                                    guard let self else { return }
+                                    self.totalSteps  = max(total, fetched)
+                                    self.currentStep = fetched
+                                    self.stepLabel   = axmQuickSync
+                                        ? "Checking Apple for newly added devices… \(fetched)"
+                                        : "Fetching org devices from Apple… \(fetched)/\(max(total, fetched))"
+                                    if let s = self.stepStartTime { self.stepElapsed = Self.fmtElapsed(-s.timeIntervalSinceNow) }
+                                },
+                                onBatchReady: { [weak self] batch, nextCursor in
+                                    guard let self else { return }
+                                    // Quick sync: the 1-day overlap re-returns known devices — commit only
+                                    // ones with no Apple record yet, and never touch the resume cursor (a
+                                    // replayed cursor would lose its filter and become a full fetch).
+                                    if axmQuickSync {
+                                        if !batch.isEmpty {
+                                            let existingSnap = await store.fetchDevicesForMerge(serials: Set(batch.map(\.serialNumber)))
+                                            let existingBySerial = Dictionary(existingSnap.map { ($0.serialNumber, $0) }, uniquingKeysWith: { a, _ in a })
+                                            let newOnes = batch.filter { existingBySerial[$0.serialNumber]?.axmDeviceId == nil }
+                                            if !newOnes.isEmpty {
+                                                let jamfOriginSnap = store.jamfCredentials.canonicalOrigin
+                                                let mergedBatch = await Task.detached(priority: .userInitiated) {
+                                                    mergeDevicesOffActor(abm: newOnes, jamf: [], mobile: [],
+                                                                         existing: existingSnap, jamfOrigin: jamfOriginSnap)
+                                                }.value.devices
+                                                try await store.upsertDevicesDurably(mergedBatch.map { $0.toDevice() })
+                                                self.quickNewSerials.formUnion(newOnes.map(\.serialNumber))
+                                                if newOnes.contains(where: { existingBySerial[$0.serialNumber] == nil }) {
+                                                    self.quickNeedsJamf = true
+                                                }
+                                            }
+                                        }
+                                        if nextCursor == nil {
+                                            self.quickFetchComplete = true
+                                            prefs.axmQuickSyncCheck = axmFetchStartedAt
+                                        }
+                                        return
+                                    }
+                                    // S3: durably commit this batch to CoreData BEFORE advancing the
+                                    // resume cursor. Merge with no Jamf input (same shape as the
+                                    // cache-fresh and Stop-partial merges) so Jamf fields already on
+                                    // disk are carried forward, never nil'd. If the save throws the
+                                    // cursor is NOT advanced and the error propagates out of
+                                    // fetchOrgDevices — the next run replays from the last committed
+                                    // batch (re-upserting a saved batch is idempotent by serial).
+                                    if !batch.isEmpty {
+                                        // Fix: this only ever needs to carry Jamf fields forward for
+                                        // this batch's own serials — fetching and re-merging the
+                                        // entire existing fleet here (fetchAllDevicesForMerge) meant
+                                        // a full-table hydration every ~10 pages during pure ABM
+                                        // pagination, each larger than the last as prior batches
+                                        // landed. A serial-scoped fetch gets the same correctness
+                                        // (every serial this merge could possibly touch) for a
+                                        // fraction of the I/O, and upsertDevicesDurably below only
+                                        // ever wrote this batch's own rows anyway.
+                                        let batchSerials   = Set(batch.map(\.serialNumber))
+                                        let existingSnap   = await store.fetchDevicesForMerge(serials: batchSerials)
                                         let jamfOriginSnap = store.jamfCredentials.canonicalOrigin
                                         let mergedBatch = await Task.detached(priority: .userInitiated) {
-                                            mergeDevicesOffActor(abm: newOnes, jamf: [], mobile: [],
+                                            mergeDevicesOffActor(abm: batch, jamf: [], mobile: [],
                                                                  existing: existingSnap, jamfOrigin: jamfOriginSnap)
                                         }.value.devices
                                         try await store.upsertDevicesDurably(mergedBatch.map { $0.toDevice() })
-                                        self.quickNewSerials.formUnion(newOnes.map(\.serialNumber))
-                                        if newOnes.contains(where: { existingBySerial[$0.serialNumber] == nil }) {
-                                            self.quickNeedsJamf = true
-                                        }
+                                    }
+                                    if let cursor = nextCursor {
+                                        prefs.axmResumeCursor       = cursor
+                                        prefs.axmResumedDeviceCount += batch.count
+                                        prefs.axmResumeScope        = currentScopeRaw
+                                        prefs.axmResumeIdentity     = currentIdentity
+                                        self.log.info("Batch committed: \(batch.count) device(s) saved (\(prefs.axmResumedDeviceCount) total), resume cursor advanced to \(cursor.prefix(20))…")
+                                    } else {
+                                        prefs.clearAxmResumeCursor()
+                                        prefs.axmQuickSyncCheck = axmFetchStartedAt
+                                        self.log.info("AxM fetch complete — resume cursor cleared.")
                                     }
                                 }
-                                if nextCursor == nil {
-                                    self.quickFetchComplete = true
-                                    prefs.axmQuickSyncCheck = axmFetchStartedAt
-                                }
-                                return
-                            }
-                            // S3: durably commit this batch to CoreData BEFORE advancing the
-                            // resume cursor. Merge with no Jamf input (same shape as the
-                            // cache-fresh and Stop-partial merges) so Jamf fields already on
-                            // disk are carried forward, never nil'd. If the save throws the
-                            // cursor is NOT advanced and the error propagates out of
-                            // fetchOrgDevices — the next run replays from the last committed
-                            // batch (re-upserting a saved batch is idempotent by serial).
-                            if !batch.isEmpty {
-                                // Fix: this only ever needs to carry Jamf fields forward for
-                                // this batch's own serials — fetching and re-merging the
-                                // entire existing fleet here (fetchAllDevicesForMerge) meant
-                                // a full-table hydration every ~10 pages during pure ABM
-                                // pagination, each larger than the last as prior batches
-                                // landed. A serial-scoped fetch gets the same correctness
-                                // (every serial this merge could possibly touch) for a
-                                // fraction of the I/O, and upsertDevicesDurably below only
-                                // ever wrote this batch's own rows anyway.
-                                let batchSerials   = Set(batch.map(\.serialNumber))
-                                let existingSnap   = await store.fetchDevicesForMerge(serials: batchSerials)
-                                let jamfOriginSnap = store.jamfCredentials.canonicalOrigin
-                                let mergedBatch = await Task.detached(priority: .userInitiated) {
-                                    mergeDevicesOffActor(abm: batch, jamf: [], mobile: [],
-                                                         existing: existingSnap, jamfOrigin: jamfOriginSnap)
-                                }.value.devices
-                                try await store.upsertDevicesDurably(mergedBatch.map { $0.toDevice() })
-                            }
-                            if let cursor = nextCursor {
-                                prefs.axmResumeCursor       = cursor
-                                prefs.axmResumedDeviceCount += batch.count
-                                prefs.axmResumeScope        = currentScopeRaw
-                                prefs.axmResumeIdentity     = currentIdentity
-                                self.log.info("Batch committed: \(batch.count) device(s) saved (\(prefs.axmResumedDeviceCount) total), resume cursor advanced to \(cursor.prefix(20))…")
-                            } else {
-                                prefs.clearAxmResumeCursor()
-                                prefs.axmQuickSyncCheck = axmFetchStartedAt
-                                self.log.info("AxM fetch complete — resume cursor cleared.")
-                            }
+                            )
+                            break
+                        } catch ABMError.staleResumeCursor(let code) where resumeFrom != nil {
+                            log.warn("Step 1/4 — Apple rejected the saved resume cursor (HTTP \(code)). Clearing it and restarting the AxM fetch from page 1.")
+                            prefs.clearAxmResumeCursor()
+                            resumeFrom = nil
+                            stepLabel  = "Restarting AxM fetch from page 1…"
                         }
-                    )
+                    }
                     // fetchOrgDevices returns partial on network failure; it throws only
                     // if a batch failed to commit (handled by _run's catch below).
                     // rawABM is empty only if credentials were bad or the fetch never started.
@@ -707,7 +720,7 @@ final class SyncEngine: ObservableObject {
                         }
                     } else {
                         runAxmCount = rawABM.count
-                        if rawABM.isEmpty && savedCursor == nil {
+                        if rawABM.isEmpty && resumeFrom == nil {
                             log.warn("Step 1/4 — AxM fetch returned 0 devices. Check credentials and network.")
                         } else {
                             let pages = max(1, (rawABM.count + pageSize - 1) / pageSize)

@@ -363,10 +363,16 @@ actor ABMService {
                 return results
             }
 
-            // Validate HTTP status — if Apple returns 400/410 on a stale cursor,
-            // the defensive fallback clears the cursor and the caller restarts from page 1.
+            // A 400/410 on the very first request of a resumed run means Apple rejected the
+            // saved cursor itself — throw so the caller clears it and restarts from page 1.
+            // Any other non-2xx keeps the current cursor for the next run.
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                await log.error("[\(scopeLabel)] /v1/orgDevices page \(pageNum): HTTP \(http.statusCode) — cursor may be stale. Flushing \(results.count + batchAccumulator.count) devices.")
+                let body = String(decoding: data.prefix(300), as: UTF8.self)
+                if resumeCursor != nil, pageCount == 0, [400, 410].contains(http.statusCode) {
+                    await log.warn("[\(scopeLabel)] /v1/orgDevices: HTTP \(http.statusCode) on saved resume cursor — Apple rejected it. Response: \(body)")
+                    throw ABMError.staleResumeCursor(statusCode: http.statusCode)
+                }
+                await log.error("[\(scopeLabel)] /v1/orgDevices page \(pageNum): HTTP \(http.statusCode) — keeping cursor for next run. Flushing \(results.count + batchAccumulator.count) devices. Response: \(body)")
                 if !batchAccumulator.isEmpty { try await onBatchReady(batchAccumulator, cursor) }
                 return results
             }
@@ -980,6 +986,7 @@ enum ABMError: LocalizedError {
     case authError(String)
     case networkError(String)
     case httpError(context: String, statusCode: Int)
+    case staleResumeCursor(statusCode: Int)
 
     var errorDescription: String? {
         switch self {
@@ -988,6 +995,7 @@ enum ABMError: LocalizedError {
         case .authError(let m):             return "ABM: Auth failed — \(m)"
         case .networkError(let m):          return "ABM: Network error — \(m)"
         case .httpError(let ctx, let code): return "ABM: HTTP \(code) from \(ctx)"
+        case .staleResumeCursor(let code):  return "ABM: saved resume cursor rejected (HTTP \(code))"
         }
     }
 }
